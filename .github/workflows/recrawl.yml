@@ -12,14 +12,30 @@ name: KASB 주간 재크롤링
 
 on:
   schedule:
-    - cron: "0 17 * * 0" # 매주 일요일 17:00 UTC = 월요일 02:00 KST
+    - cron: "0 17 * * 0-4" # 평일 02:00 KST에 확인 — 월요일에 수집, 실패하면 화~금에 다시(scripts/schedule-gate.mjs)
   workflow_dispatch: {}
 
 permissions:
   contents: write
+  actions: read
 
 jobs:
+  gate:
+    runs-on: ubuntu-latest
+    outputs:
+      go: ${{ steps.g.outputs.go }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          sparse-checkout: scripts
+      - id: g
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: node scripts/schedule-gate.mjs weekly
+
   recrawl:
+    needs: gate
+    if: needs.gate.outputs.go == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 350 # 전체 크롤링은 기준서 수 x 조문 수 만큼 호출이 많아 시간이 걸릴 수 있음
     steps:
@@ -31,6 +47,10 @@ jobs:
 
       - name: 크롤링 실행 (표준 라이브러리만 사용, 의존성 설치 불필요)
         run: python3 -u crawler/crawl_kasb.py
+
+      - name: 수집량 확인(원천 장애 때 적은 자료로 덮지 않음)
+        if: always()
+        run: python3 crawler/check_counts.py
 
       - name: 변경사항 커밋 & 푸시
         if: always() # 타임아웃/취소로 위 스텝이 중간에 끊겨도, 그때까지 체크포인트된 데이터는 커밋한다
