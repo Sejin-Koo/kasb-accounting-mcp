@@ -4,10 +4,10 @@
 // KRX Regulation MCP(krx-regulation-mcp.vercel.app)와 동일한 프로토콜/배포 구조를 따른다.
 //
 //   1) search_kasb_standard : 회계기준서(K-IFRS/일반기업회계기준/기타기준서) 조문 키워드 검색
-//                              -> data/standards_search_index.json 에서 검색 (주간 재크롤링, 캐시)
+//                              -> data/standards_full.json 본문 전체에서 검색 (주간 재크롤링, 캐시)
 //   2) get_kasb_standard_text : 특정 기준서(stdNum)의 조문 전문을 db.kasb.or.kr에서 실시간 조회
 //                                (캐시 없음, 항상 최신)
-//   3) search_kasb_qna : 질의회신요약 키워드 검색 -> data/qna_search_index.json 에서 검색(캐시)
+//   3) search_kasb_qna : 질의회신요약 키워드 검색 -> data/qna_full.json 본문 전체에서 검색(캐시)
 //   4) get_kasb_qna_detail : 특정 질의회신 전문 조회 -> data/qna_full.json 에서 조회
 //                             (목록 API 자체에 전문이 포함되어 있어 별도 실시간 상세 API가 불필요함,
 //                              2026-07-21 확인)
@@ -32,17 +32,80 @@ function loadJson(filename, fallback) {
   }
 }
 
-// 매 요청마다 새로 읽지 않도록 콜드스타트 시 1회 로드 (Vercel 함수 인스턴스 재사용 시 캐시됨)
-let STANDARDS_INDEX = null;
-let QNA_INDEX = null;
-let QNA_FULL = null;
+// 매 요청마다 새로 읽지 않도록 첫 사용 때 1회 로드 (Vercel 함수 인스턴스 재사용 시 캐시됨)
+//
+// ★ 검색은 본문 전체에서 한다. 2026-12-27까지는 *_search_index.json(본문 앞 200자)만 뒤져, 뒤쪽에만 나오는 말은
+//   오류 없이 빠졌다(실측: 질의회신 '사업결합' 59건 → 본문 기준 111건).
+let STANDARDS = null; // [{ rec, level, title, body }] 목차 순서. title·body는 공백 뺀 소문자
+let QNA = null;
 let META = null;
 
-function ensureLoaded() {
-  if (STANDARDS_INDEX === null) STANDARDS_INDEX = loadJson("standards_search_index.json", []);
-  if (QNA_INDEX === null) QNA_INDEX = loadJson("qna_search_index.json", []);
-  if (QNA_FULL === null) QNA_FULL = loadJson("qna_full.json", []);
+function loadStandards() {
+  if (STANDARDS === null) {
+    const full = loadJson("standards_full.json", {});
+    const out = [];
+    for (const std of Object.values(full)) {
+      for (const d of std.documents || []) {
+        out.push({
+          std: std.stdNum,
+          level: d.level || 0,
+          title: normalize(d.title) + "\n" + normalize(std.title),
+          body: normalize(d.fullText),
+          text: d.fullText || "",
+          rec: {
+            type: "standard", category: std.category, categoryLabel: std.categoryLabel, stdNum: std.stdNum, stdTitle: std.title,
+            documentId: d.documentId, docTitle: d.title, ref: d.ref, url: `https://${KASB_HOST}/s/${std.stdNum}/${d.documentId}`,
+          },
+        });
+      }
+    }
+    // 원래 색인과 같은 순서(K-IFRS → 일반 → 기타, 번호순)
+    const rank = { kifrs: 0, gaap: 1, etc: 2 };
+    const pos = new Map(out.map((x, k) => [x, k]));
+    out.sort((a, b) => (rank[a.rec.category] ?? 9) - (rank[b.rec.category] ?? 9) || Number(a.std) - Number(b.std) || pos.get(a) - pos.get(b));
+    if (!out.length) return null; // 다음 호출에서 다시 읽는다
+    STANDARDS = out;
+  }
+  return STANDARDS;
+}
+function loadQna() {
+  if (QNA === null) {
+    const full = loadJson("qna_full.json", []);
+    if (!full.length) return null;
+    QNA = full.map((q) => ({ q, title: normalize(q.title), body: normalize(q.fullContent) }));
+  }
+  return QNA;
+}
+function meta() {
   if (META === null) META = loadJson("meta.json", {});
+  return META;
+}
+const LOAD_FAIL = { error: "서버가 회계기준 자료 파일을 읽지 못해 검색하지 못했습니다('검색 결과 없음'이 아닙니다). 잠시 뒤 다시 조회하세요." };
+
+// 원천 날짜는 한국시간 0시를 UTC로 적은 값이다("2026-04-29T15:00:00Z" = 2026-04-30). 그대로 보이면 하루 이르게 읽힌다.
+function kstDate(v) {
+  const t = Date.parse(v);
+  return Number.isNaN(t) || !/T/.test(String(v)) ? v : new Date(t + 9 * 3600e3).toISOString().slice(0, 10);
+}
+
+/** 검색어가 나온 자리 앞뒤를 보여 준다(공백을 무시하고 찾는다). */
+function excerpt(text, key, size = 240) {
+  const flat = String(text || "").replace(/\s+/g, " ").trim();
+  const re = new RegExp([...key].map((c) => c.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join("\\s*"), "i");
+  const at = flat.search(re);
+  if (at <= 60) return flat.slice(0, size);
+  return `…${flat.slice(at - 60, at - 60 + size)}`;
+}
+
+/** 검색 조건: 이어진 말 그대로 → 0건이고 낱말이 둘 이상이면 낱말이 모두 든 것. */
+function matcher(keyword) {
+  const whole = normalize(keyword);
+  const words = String(keyword).trim().split(/\s+/).map(normalize).filter(Boolean);
+  return {
+    whole, words,
+    exact: (x) => x.title.includes(whole) || x.body.includes(whole),
+    all: (x) => words.every((w) => x.title.includes(w) || x.body.includes(w)),
+  };
 }
 
 function httpsGetJson(pathAndQuery) {
@@ -87,26 +150,45 @@ function normalize(s) {
 // ---- Tool implementations ---------------------------------------------------
 
 function toolSearchKasbStandard({ keyword, category, limit }) {
-  ensureLoaded();
-  if (!keyword || !keyword.trim()) {
-    return { error: "keyword는 필수입니다." };
-  }
-  const nk = normalize(keyword);
+  if (!keyword || !keyword.trim()) return { error: "keyword는 필수입니다." };
+  const docs = loadStandards();
+  if (!docs) return LOAD_FAIL;
+  const m = matcher(keyword);
   const max = Math.min(Math.max(parseInt(limit || 20, 10), 1), 100);
-  let results = STANDARDS_INDEX.filter((r) => {
-    if (category && r.category !== category) return false;
-    return (
-      normalize(r.docTitle).includes(nk) ||
-      normalize(r.stdTitle).includes(nk) ||
-      normalize(r.snippet).includes(nk)
-    );
-  });
-  const total = results.length;
-  results = results.slice(0, max);
+  // 상위 목차의 본문에는 하위 문서 본문이 모두 들어 있다. 하위 문서가 걸리면 상위는 빼고 가장 좁은 문서만 준다
+  // (제목에 그 말이 있는 상위 목차는 남긴다).
+  const run = (hit, titleHit) => {
+    const flags = docs.map((x) => (!category || x.rec.category === category) && hit(x));
+    return docs.filter((x, i) => {
+      if (!flags[i]) return false;
+      if (titleHit(x.title.split("\n")[0])) return true;
+      for (let k = i + 1; k < docs.length && docs[k].std === x.std && docs[k].level > x.level; k++) if (flags[k]) return false;
+      return true;
+    });
+  };
+  let mode = "이어진 말";
+  let found = run(m.exact, (t) => t.includes(m.whole));
+  if (!found.length && m.words.length > 1) {
+    mode = "낱말 모두 포함";
+    found = run(m.all, (t) => m.words.every((w) => t.includes(w)));
+  }
+  const inTitle = (x) => x.title.split("\n")[0].includes(m.whole);
+  // 제목에 있는 문서를 먼저, 그다음 본문에만 있는 문서(각각 기준서 번호순)
+  const ordered = [...found.filter(inTitle), ...found.filter((x) => !inTitle(x))];
+  const results = ordered.slice(0, max).map((x) => ({
+    ...x.rec,
+    일치위치: inTitle(x) ? "제목" : "본문",
+    snippet: excerpt(x.text, x.body.includes(m.whole) ? m.whole : m.words[0]),
+  }));
+  const byStd = {};
+  for (const x of found) byStd[`${x.rec.stdTitle}`] = (byStd[`${x.rec.stdTitle}`] || 0) + 1;
   return {
-    total,
+    total: found.length,
     returned: results.length,
-    dataAsOf: META.crawledAt || null,
+    dataAsOf: meta().crawledAt || null,
+    검색범위: `제목과 본문 전체(${mode}). 상·하위 목차가 함께 걸리면 가장 좁은 문서만 셌습니다.`,
+    기준서별_건수: byStd,
+    ...(found.length > results.length ? { 잘림: `전체 ${found.length}건 중 ${results.length}건 — 제목 일치, 기준서 번호순. limit(최대 100)을 올리거나 category·더 긴 말로 좁히세요.` } : {}),
     note:
       "이 결과는 주간 재크롤링 캐시(dataAsOf 기준)입니다. 조문 전문과 최신 개정 여부는 " +
       "get_kasb_standard_text로 실시간 재조회하세요.",
@@ -163,32 +245,48 @@ async function toolGetKasbStandardText({ stdNum, documentId }) {
 }
 
 function toolSearchKasbQna({ keyword, limit }) {
-  ensureLoaded();
-  if (!keyword || !keyword.trim()) {
-    return { error: "keyword는 필수입니다." };
-  }
-  const nk = normalize(keyword);
+  if (!keyword || !keyword.trim()) return { error: "keyword는 필수입니다." };
+  const list = loadQna();
+  if (!list) return LOAD_FAIL;
+  const m = matcher(keyword);
   const max = Math.min(Math.max(parseInt(limit || 20, 10), 1), 100);
-  let results = QNA_INDEX.filter(
-    (r) => normalize(r.title).includes(nk) || normalize(r.snippet).includes(nk)
-  );
-  const total = results.length;
-  results = results.slice(0, max);
+  let mode = "이어진 말";
+  let found = list.filter(m.exact);
+  if (!found.length && m.words.length > 1) {
+    mode = "낱말 모두 포함";
+    found = list.filter(m.all);
+  }
+  const titleHits = found.filter((x) => x.title.includes(m.whole)).length;
+  const results = found.slice(0, max).map((x) => ({
+    type: "qna",
+    id: x.q.id,
+    docNumber: x.q.docNumber,
+    date: kstDate(x.q.date),
+    title: x.q.title,
+    relStds: String(x.q.relStds || "").replace(/<br\s*\/?>/gi, " / ").replace(/<[^>]+>/g, "").replace(/&nbsp;/g, " "),
+    일치위치: x.title.includes(m.whole) ? "제목" : "본문",
+    snippet: excerpt(x.q.fullContent, x.body.includes(m.whole) ? m.whole : m.words[0]),
+    url: x.q.url,
+  }));
   return {
-    total,
+    total: found.length,
+    제목일치: titleHits,
     returned: results.length,
-    dataAsOf: META.crawledAt || null,
+    dataAsOf: meta().crawledAt || null,
+    검색범위: `제목과 본문 전체(${mode}), 최신순`,
+    ...(found.length > results.length ? { 잘림: `전체 ${found.length}건 중 최신 ${results.length}건. limit(최대 100)을 올리거나 더 긴 말로 좁히세요.` } : {}),
     note: "이 결과는 주간 재크롤링 캐시(dataAsOf 기준)입니다. 전문은 get_kasb_qna_detail로 조회하세요.",
     results,
   };
 }
 
 function toolGetKasbQnaDetail({ qnaId }) {
-  ensureLoaded();
   if (!qnaId) return { error: "qnaId는 필수입니다." };
-  const item = QNA_FULL.find((q) => String(q.id) === String(qnaId));
-  if (!item) return { error: `qnaId=${qnaId} 를 찾지 못했습니다.` };
-  return { ...item, dataAsOf: META.crawledAt || null };
+  const list = loadQna();
+  if (!list) return LOAD_FAIL;
+  const hit = list.find((x) => String(x.q.id) === String(qnaId));
+  if (!hit) return { error: `qnaId=${qnaId} 를 찾지 못했습니다.` };
+  return { ...hit.q, date: kstDate(hit.q.date), dataAsOf: meta().crawledAt || null };
 }
 
 // ---- MCP protocol plumbing ---------------------------------------------------
@@ -197,7 +295,7 @@ const TOOLS = [
   {
     name: "search_kasb_standard",
     description:
-      "[회계기준서 검색] K-IFRS/일반기업회계기준/기타기준서 조문을 키워드로 검색(주간 캐시). " +
+      "[회계기준서 검색] K-IFRS/일반기업회계기준/기타기준서 조문의 제목과 본문 전체를 키워드로 검색(주간 캐시). " +
       "category: kifrs|gaap|etc 로 필터 가능.",
     inputSchema: {
       type: "object",
@@ -230,7 +328,7 @@ const TOOLS = [
   },
   {
     name: "search_kasb_qna",
-    description: "[질의회신요약 검색] 회계기준원/금융감독원 질의회신요약을 키워드로 검색(주간 캐시).",
+    description: "[질의회신요약 검색] 회계기준원/금융감독원 질의회신요약의 제목과 본문 전체를 키워드로 검색(주간 캐시, 최신순).",
     inputSchema: {
       type: "object",
       properties: {
@@ -449,3 +547,4 @@ module.exports = async (req, res) => {
 
   res.end();
 };
+module.exports.callTool = callTool; // 시험용
